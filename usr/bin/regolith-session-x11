@@ -1,9 +1,13 @@
 #!/bin/bash
 # This script initializes Regolith Xresources and launches i3.
+# Enhanced with COSMIC session support
 
 set -Eeu -o pipefail
 
-source /usr/lib/regolith/regolith-session-common.sh
+# Source common functions from local directory
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+# source /usr/lib/regolith/regolith-session-common.sh  # COMMENTED: using local interdependency
+source "$SCRIPT_DIR/regolith-session-common.sh"
 
 gdm3_xrdb_fixup() {
     if xrescat testkey defaultval > /dev/null 2>&1; then
@@ -23,10 +27,8 @@ gdm3_xrdb_fixup() {
 # Check if NOTIFY_SOCKET is available. This is used as a
 # test to see if the session uses systemd
 if [ -z "${NOTIFY_SOCKET-}" ]; then
-  # Register with gnome-session so that it does not kill the whole session thinking it is dead.
-  if [ -n "${DESKTOP_AUTOSTART_ID-}" ]; then
-      dbus-send --print-reply --session --dest=org.gnome.SessionManager "/org/gnome/SessionManager" org.gnome.SessionManager.RegisterClient "string:Regolith-X11" "string:$DESKTOP_AUTOSTART_ID"
-  fi
+  # Enhanced session registration with COSMIC support
+  register_with_session_manager "Regolith-X11" "x11"
 
   # Export environment from Environment.d
   while read -r l; do
@@ -54,7 +56,24 @@ if [ ! -e "$UPDATE_FLAG_DIR" ]; then
 fi
 
 resolve_default_config_file
-echo "Regolith is launching i3 with $I3_CONFIG_FILE"
+
+# Set XDG_CURRENT_DESKTOP based on session manager
+CHOSEN_MANAGER=$(choose_session_manager)
+case "$CHOSEN_MANAGER" in
+    "cosmic")
+        export XDG_CURRENT_DESKTOP="Regolith:COSMIC"
+        ;;
+    "gnome")
+        if [ -z "${XDG_CURRENT_DESKTOP:-}" ]; then
+            export XDG_CURRENT_DESKTOP="Regolith:GNOME-Flashback:GNOME"
+        fi
+        ;;
+    *)
+        export XDG_CURRENT_DESKTOP="Regolith"
+        ;;
+esac
+
+echo "Regolith is launching i3 with $I3_CONFIG_FILE (Session Manager: $CHOSEN_MANAGER)"
 i3 -c "$I3_CONFIG_FILE"
 
 # Run user's post logout script if script. Post logout means that the X session is closed at this point.

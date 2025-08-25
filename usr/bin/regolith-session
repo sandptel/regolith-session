@@ -1,33 +1,188 @@
 #!/bin/bash
+# Enhanced regolith-session with COSMIC support
 # shellcheck disable=SC1091
 set -Eeu -o pipefail
 
-SESSION_TYPE=$1
+echo "[DEBUG] ===== REGOLITH SESSION MANAGER START ====="
+echo "[DEBUG] Script: $0"
+echo "[DEBUG] PID: $$"
+echo "[DEBUG] Args: $*"
 
-if [[ "$SESSION_TYPE" == "regolith-x11" ]]; then 
-    echo "Starting x11 Session..."
-
-    if [ -z "$XDG_CURRENT_DESKTOP" ]; then
-        export XDG_CURRENT_DESKTOP="Regolith:GNOME-Flashback:GNOME"
-    fi
-elif [[ "$SESSION_TYPE" == "regolith-wayland" ]]; then 
-    echo "Starting Wayland Session..."
-else 
-    echo "Session type must be specified by caller: regolith-wayland, regolith-x11. Unrecognized: '$SESSION_TYPE'"
+if [ $# -eq 0 ]; then
+    echo "[ERROR] No session type specified"
+    echo "[ERROR] Usage: $0 <session-type>"
+    echo "[ERROR] Valid session types: regolith-wayland, regolith-x11"
     exit 1
 fi
 
-# Determine gnome-session api based on system, since `gnome-session --version` returns ""
-if [ -f /etc/os-release ]; then
-    source /etc/os-release
+SESSION_TYPE=$1
+echo "[DEBUG] Session type: $SESSION_TYPE"
 
-    if [[ "$VERSION_CODENAME" == "jammy" || "$VERSION_CODENAME" == "bookworm" ]]; then
-        echo "Using gnome-session built-in session"
-        exec gnome-session --builtin --session=$SESSION_TYPE --disable-acceleration-check "$@"        
-    else
-        exec gnome-session --session=$SESSION_TYPE --disable-acceleration-check "$@"                
-    fi
-else
-    echo "No /etc/os-release, guessing gnome-session cli api..."
-    exec gnome-session --session=$SESSION_TYPE --disable-acceleration-check "$@"
+# Source common functions from local directory
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+echo "[DEBUG] Script directory: $SCRIPT_DIR"
+echo "[DEBUG] Looking for common script at: $SCRIPT_DIR/regolith-session-common.sh"
+
+if [ ! -f "$SCRIPT_DIR/regolith-session-common.sh" ]; then
+    echo "[ERROR] Common script not found at: $SCRIPT_DIR/regolith-session-common.sh"
+    exit 1
 fi
+
+echo "[DEBUG] Sourcing common functions..."
+source "$SCRIPT_DIR/regolith-session-common.sh"
+echo "[DEBUG] Common functions sourced successfully"
+
+# Detect available session managers
+echo "[DEBUG] ===== SESSION MANAGER DETECTION ====="
+CHOSEN_MANAGER=$(choose_session_manager)
+echo "[DEBUG] Chosen session manager: $CHOSEN_MANAGER"
+debug_log "Using session manager: $CHOSEN_MANAGER for session type: $SESSION_TYPE"
+
+# Launch session based on chosen manager
+launch_session() {
+    echo "[DEBUG] launch_session called with manager: $CHOSEN_MANAGER"
+    case "$CHOSEN_MANAGER" in
+        "cosmic")
+            echo "[DEBUG] Launching COSMIC session"
+            launch_cosmic_session
+            ;;
+        "gnome")
+            echo "[DEBUG] Launching GNOME session"
+            launch_gnome_session
+            ;;
+        "minimal")
+            echo "[DEBUG] Launching minimal session"
+            launch_minimal_session
+            ;;
+        *)
+            error_log "Unknown session manager: $CHOSEN_MANAGER"
+            exit 1
+            ;;
+    esac
+}
+
+launch_cosmic_session() {
+    echo "[DEBUG] Launching COSMIC session (enhanced)"
+    
+    # Reset failed systemd units like COSMIC does
+    if command -v systemctl >/dev/null; then
+        echo "[DEBUG] Resetting failed systemd units..."
+        for unit in $(systemctl --user --no-legend --state=failed --plain list-units 2>/dev/null | cut -f1 -d' '); do
+            partof="$(systemctl --user show -p PartOf --value "$unit" 2>/dev/null || true)"
+            for target in regolith-session.target cosmic-session.target graphical-session.target; do
+                if [ "$partof" = "$target" ]; then
+                    echo "[DEBUG] Resetting failed unit: $unit"
+                    systemctl --user reset-failed "$unit" 2>/dev/null || true
+                    break
+                fi
+            done
+        done
+    fi
+    
+    # Set up COSMIC-style environment
+    export XDG_CURRENT_DESKTOP="Regolith:COSMIC"
+    export XDG_SESSION_TYPE="wayland"
+    export XCURSOR_THEME="${XCURSOR_THEME:=Cosmic}"
+    export _JAVA_AWT_WM_NONREPARENTING=1
+    export GDK_BACKEND=wayland,x11
+    export MOZ_ENABLE_WAYLAND=1
+    export QT_QPA_PLATFORM="wayland;xcb"
+    export QT_AUTO_SCREEN_SCALE_FACTOR=1
+    export QT_ENABLE_HIGHDPI_SCALING=1
+    
+    # Import environment to systemd
+    if command -v systemctl >/dev/null; then
+        echo "[DEBUG] Importing environment to systemd user session..."
+        systemctl --user import-environment XDG_SESSION_TYPE XDG_CURRENT_DESKTOP 2>/dev/null || true
+    fi
+    
+    if [[ "$SESSION_TYPE" == "regolith-wayland" ]]; then
+        # Resolve Sway config
+        resolve_default_config_file
+        SWAY_CONFIG="${SWAY_CONFIG_FILE:-/etc/regolith/sway/config}"
+        
+        echo "[DEBUG] Using Sway config: $SWAY_CONFIG"
+        
+        # COSMIC session with Sway
+        if [[ -z "${DBUS_SESSION_BUS_ADDRESS}" ]]; then
+            echo "[DEBUG] Starting COSMIC session with dbus-run-session..."
+            exec /usr/bin/dbus-run-session -- "${COSMIC_SESSION_PATH}" sway -c "$SWAY_CONFIG"
+        else
+            echo "[DEBUG] Starting COSMIC session with existing D-Bus..."
+            exec "${COSMIC_SESSION_PATH}" sway -c "$SWAY_CONFIG"
+        fi
+    else
+        # X11 session with COSMIC (experimental)
+        echo "[DEBUG] COSMIC X11 session not fully implemented, falling back to GNOME"
+        launch_gnome_session
+    fi
+}
+
+launch_gnome_session() {
+    debug_log "Launching GNOME session"
+    
+    # Set appropriate desktop environment
+    if [[ "$SESSION_TYPE" == "regolith-wayland" ]]; then
+        export XDG_CURRENT_DESKTOP="Regolith-Wayland:GNOME:sway"
+        echo "Starting Wayland Session..."
+    elif [[ "$SESSION_TYPE" == "regolith-x11" ]]; then
+        if [ -z "${XDG_CURRENT_DESKTOP:-}" ]; then
+            export XDG_CURRENT_DESKTOP="Regolith:GNOME-Flashback:GNOME"
+        fi
+        echo "Starting x11 Session..."
+    else 
+        echo "Session type must be specified by caller: regolith-wayland, regolith-x11. Unrecognized: '$SESSION_TYPE'"
+        exit 1
+    fi
+    
+    # Version-specific session arguments
+    local session_args="--session=$SESSION_TYPE --disable-acceleration-check"
+    
+    # Determine gnome-session api based on system, since `gnome-session --version` returns ""
+    if [ -f /etc/os-release ]; then
+        source /etc/os-release
+        
+        if [[ "$VERSION_CODENAME" == "jammy" || "$VERSION_CODENAME" == "bookworm" ]]; then
+            echo "Using gnome-session built-in session"
+            session_args="--builtin $session_args"
+        fi
+    else
+        echo "No /etc/os-release, guessing gnome-session cli api..."
+    fi
+    
+    debug_log "Executing: gnome-session $session_args"
+    exec gnome-session $session_args "$@"
+}
+
+launch_minimal_session() {
+    debug_log "Launching minimal session"
+    export XDG_CURRENT_DESKTOP="Regolith"
+    
+    echo "[DEBUG] Session type check: $SESSION_TYPE"
+    if [[ "$SESSION_TYPE" == "regolith-wayland" ]]; then
+        export XDG_SESSION_TYPE="wayland"
+        echo "[DEBUG] Starting Wayland Session..."
+        echo "[DEBUG] Executing: $SCRIPT_DIR/regolith-session-wayland"
+        if [ ! -x "$SCRIPT_DIR/regolith-session-wayland" ]; then
+            echo "[ERROR] regolith-session-wayland not executable at: $SCRIPT_DIR/regolith-session-wayland"
+            exit 1
+        fi
+        exec "$SCRIPT_DIR/regolith-session-wayland"
+    elif [[ "$SESSION_TYPE" == "regolith-x11" ]]; then
+        echo "[DEBUG] Starting x11 Session..."
+        echo "[DEBUG] Executing: $SCRIPT_DIR/regolith-session-x11"
+        if [ ! -x "$SCRIPT_DIR/regolith-session-x11" ]; then
+            echo "[ERROR] regolith-session-x11 not executable at: $SCRIPT_DIR/regolith-session-x11"
+            exit 1
+        fi
+        exec "$SCRIPT_DIR/regolith-session-x11"
+    else 
+        echo "[ERROR] Session type must be specified by caller: regolith-wayland, regolith-x11. Unrecognized: '$SESSION_TYPE'"
+        exit 1
+    fi
+}
+
+# Main execution
+echo "[DEBUG] ===== LAUNCHING SESSION ====="
+launch_session "$@"
+echo "[DEBUG] ===== SESSION ENDED ====="

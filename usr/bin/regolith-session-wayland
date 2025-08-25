@@ -1,65 +1,221 @@
 #!/bin/bash
 # This script initializes Regolith Trawn resources and launches Sway.
+# Enhanced with COSMIC session support
 
 set -Eeu -o pipefail
-source /usr/lib/regolith/regolith-session-common.sh
+
+echo "[DEBUG] ===== REGOLITH WAYLAND SESSION START ====="
+echo "[DEBUG] Script: $0"
+echo "[DEBUG] PID: $$"
+echo "[DEBUG] Args: $*"
+echo "[DEBUG] PWD: $(pwd)"
+echo "[DEBUG] USER: ${USER:-unknown}"
+echo "[DEBUG] XDG_SESSION_TYPE: ${XDG_SESSION_TYPE:-unset}"
+echo "[DEBUG] XDG_CURRENT_DESKTOP: ${XDG_CURRENT_DESKTOP:-unset}"
+echo "[DEBUG] REGOLITH_SESSION_MANAGER: ${REGOLITH_SESSION_MANAGER:-unset}"
+
+# Source common functions from local directory
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+echo "[DEBUG] Script directory: $SCRIPT_DIR"
+echo "[DEBUG] Looking for common script at: $SCRIPT_DIR/regolith-session-common.sh"
+
+if [ ! -f "$SCRIPT_DIR/regolith-session-common.sh" ]; then
+    echo "[ERROR] Common script not found at: $SCRIPT_DIR/regolith-session-common.sh"
+    exit 1
+fi
+
+# source /usr/lib/regolith/regolith-session-common.sh  # COMMENTED: using local interdependency
+echo "[DEBUG] Sourcing common functions..."
+source "$SCRIPT_DIR/regolith-session-common.sh"
+echo "[DEBUG] Common functions sourced successfully"
 
 # Check if NOTIFY_SOCKET is available. This is used as a
 # test to see if the session uses systemd
+echo "[DEBUG] Checking NOTIFY_SOCKET: ${NOTIFY_SOCKET:-unset}"
 if [ -z "${NOTIFY_SOCKET-}" ]; then
+  echo "[DEBUG] No NOTIFY_SOCKET - starting manual session setup"
+  
   # Start trawl daemon manually
-  trawld&
-
-  # Register with gnome-session so that it does not kill the whole session thinking it is dead.
-  if [ -n "${DESKTOP_AUTOSTART_ID-}" ]; then
-      dbus-send --print-reply --session --dest=org.gnome.SessionManager "/org/gnome/SessionManager" org.gnome.SessionManager.RegisterClient "string:Regolith-Wayland" "string:$DESKTOP_AUTOSTART_ID"
+  echo "[DEBUG] Starting trawld daemon..."
+  if command -v trawld >/dev/null 2>&1; then
+      trawld&
+      echo "[DEBUG] trawld started with PID: $!"
+  else
+      echo "[ERROR] trawld command not found!"
   fi
 
-  # Export environmentt from Environment.d
-  while read -r l; do
-      eval export $l
-  done < <(/usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator)
+  # Enhanced session registration with COSMIC support
+  echo "[DEBUG] Attempting session registration..."
+  register_with_session_manager "Regolith-Wayland" "wayland"
+  echo "[DEBUG] Session registration completed"
+
+  # Export environment from Environment.d
+  echo "[DEBUG] Loading environment from systemd environment generators..."
+  if [ -x /usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator ]; then
+      while read -r l; do
+          echo "[DEBUG] Exporting: $l"
+          eval export $l
+      done < <(/usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator)
+  else
+      echo "[WARN] systemd environment generator not found"
+  fi
+else
+  echo "[DEBUG] NOTIFY_SOCKET available - using systemd session management"
 fi
 
 # --------- Script Main -----------
-resolve_default_config_file
+echo "[DEBUG] ===== MAIN SCRIPT EXECUTION ====="
 
-load_standard_trawlres
+echo "[DEBUG] Resolving default config file..."
+resolve_default_config_file
+echo "[DEBUG] SWAY_CONFIG_FILE resolved to: ${SWAY_CONFIG_FILE:-unset}"
+
+echo "[DEBUG] Loading standard trawl resources..."
+if command -v trawldb >/dev/null 2>&1; then
+    load_standard_trawlres
+    echo "[DEBUG] Standard trawl resources loaded"
+else
+    echo "[ERROR] trawldb command not found!"
+fi
+
+echo "[DEBUG] Loading regolith trawl resources..."
 load_regolith_trawlres
+echo "[DEBUG] Regolith trawl resources loaded"
 
 # workaround to prevent always loading the default look 
+echo "[DEBUG] Loading regolith trawl resources (second pass)..."
 load_regolith_trawlres 
+echo "[DEBUG] Second pass completed"
 
+echo "[DEBUG] Performing trawl sway cleanup..."
 trawl_sway_cleanup
+echo "[DEBUG] Trawl sway cleanup completed"
 
 UPDATE_FLAG_DIR="$HOME/.config/regolith3/flags"
+echo "[DEBUG] Checking update flag directory: $UPDATE_FLAG_DIR"
 if [ ! -e "$UPDATE_FLAG_DIR" ]; then
+    echo "[DEBUG] First session load detected - configuring desktop settings"
     # flag file has not been created, meaning this is first session load
     # in this case, we need to configure some desktop settings from the look
     LOADER_PATH="$($RESOURCE_GETTER regolith.look.loader)"
+    echo "[DEBUG] Loader path: ${LOADER_PATH:-unset}"
     if [ -n  "$LOADER_PATH" ]; then
+        echo "[DEBUG] Loading look-specific script: $LOADER_PATH"
         # Load the look-specific script that has a function called load_look()
         source "$LOADER_PATH"
         # Call look function to update UI
+        echo "[DEBUG] Calling load_look function..."
         load_look
+        echo "[DEBUG] load_look completed"
+    else
+        echo "[WARN] No loader path found"
+    fi
+else
+    echo "[DEBUG] Update flag directory exists - skipping initial setup"
+fi
+
+# Set XDG_CURRENT_DESKTOP based on session manager
+echo "[DEBUG] ===== SESSION MANAGER SELECTION ====="
+CHOSEN_MANAGER=$(choose_session_manager)
+echo "[DEBUG] Chosen session manager: $CHOSEN_MANAGER"
+
+case "$CHOSEN_MANAGER" in
+    "cosmic")
+        export XDG_CURRENT_DESKTOP="Regolith:COSMIC"
+        export XDG_SESSION_TYPE="wayland"
+        echo "[DEBUG] Set desktop environment for COSMIC"
+        ;;
+    "gnome")
+        export XDG_CURRENT_DESKTOP="Regolith-Wayland:GNOME:sway"
+        echo "[DEBUG] Set desktop environment for GNOME"
+        ;;
+    *)
+        export XDG_CURRENT_DESKTOP="Regolith-Wayland:sway"
+        echo "[DEBUG] Set desktop environment for minimal session"
+        ;;
+esac
+
+echo "[DEBUG] Final XDG_CURRENT_DESKTOP: $XDG_CURRENT_DESKTOP"
+echo "[DEBUG] Final XDG_SESSION_TYPE: ${XDG_SESSION_TYPE:-unset}"
+
+# Start sway-regolith
+echo "[DEBUG] ===== LAUNCHING SWAY ====="
+
+# Enhanced environment setup (COSMIC-style)
+export XDG_SESSION_TYPE="wayland"
+export XCURSOR_THEME="${XCURSOR_THEME:=Cosmic}"
+export _JAVA_AWT_WM_NONREPARENTING=1
+export GDK_BACKEND=wayland,x11
+export MOZ_ENABLE_WAYLAND=1
+export QT_QPA_PLATFORM="wayland;xcb"
+export QT_AUTO_SCREEN_SCALE_FACTOR=1
+export QT_ENABLE_HIGHDPI_SCALING=1
+
+# Import environment to systemd if available
+if command -v systemctl >/dev/null; then
+    echo "[DEBUG] Importing environment to systemd user session..."
+    systemctl --user import-environment XDG_SESSION_TYPE XDG_CURRENT_DESKTOP 2>/dev/null || true
+fi
+
+if command -v trawlcat >/dev/null 2>&1; then
+    unsupported_gpu=$(trawlcat regolith.sway.unsupported_gpu false)
+    echo "[DEBUG] Unsupported GPU setting: $unsupported_gpu"
+else
+    unsupported_gpu="false"
+    echo "[WARN] trawlcat not found, defaulting unsupported_gpu to false"
+fi
+
+echo "[DEBUG] Regolith is launching Sway with $SWAY_CONFIG_FILE (Session Manager: $CHOSEN_MANAGER)"
+
+if [ ! -f "$SWAY_CONFIG_FILE" ]; then
+    echo "[ERROR] Sway config file not found: $SWAY_CONFIG_FILE"
+    exit 1
+fi
+
+if ! command -v sway >/dev/null 2>&1; then
+    echo "[ERROR] Sway command not found!"
+    exit 1
+fi
+
+# Check if we should use COSMIC session manager
+if [ "$CHOSEN_MANAGER" = "cosmic" ] && [ -x "/usr/bin/cosmic-session" ]; then
+    echo "[DEBUG] Using COSMIC session manager to start Sway..."
+    if [[ -z "${DBUS_SESSION_BUS_ADDRESS}" ]]; then
+        echo "[DEBUG] Starting with dbus-run-session..."
+        if [[ "${unsupported_gpu,,}" == "true" ]]; then
+            exec /usr/bin/dbus-run-session -- /usr/bin/cosmic-session sway -c "$SWAY_CONFIG_FILE" --unsupported-gpu
+        else
+            exec /usr/bin/dbus-run-session -- /usr/bin/cosmic-session sway -c "$SWAY_CONFIG_FILE"
+        fi
+    else
+        echo "[DEBUG] Starting with existing D-Bus session..."
+        if [[ "${unsupported_gpu,,}" == "true" ]]; then
+            exec /usr/bin/cosmic-session sway -c "$SWAY_CONFIG_FILE" --unsupported-gpu
+        else
+            exec /usr/bin/cosmic-session sway -c "$SWAY_CONFIG_FILE"
+        fi
+    fi
+else
+    echo "[DEBUG] Starting sway directly..."
+    if [[ "${unsupported_gpu,,}" == "true" ]]; then
+        echo "[DEBUG] Using --unsupported-gpu flag"
+        sway -c "$SWAY_CONFIG_FILE" --unsupported-gpu
+    else
+        echo "[DEBUG] Starting sway normally"
+        sway -c "$SWAY_CONFIG_FILE" 
     fi
 fi
 
-# Set XDG_CURRENT_DESKTOP
-export XDG_CURRENT_DESKTOP="Regolith-Wayland:GNOME:sway"
-
-# Start sway-regolith
-unsupported_gpu=$(trawlcat regolith.sway.unsupported_gpu false)
-echo "Regolith is launching Sway with $SWAY_CONFIG_FILE"
-
-if [[ "${unsupported_gpu,,}" == "true" ]]; then
-    sway -c "$SWAY_CONFIG_FILE" --unsupported-gpu
-else
-    sway -c "$SWAY_CONFIG_FILE" 
-fi
+echo "[DEBUG] Sway has exited"
 
 # Run user's post logout script if script. Post logout means that the wayland session has been terminated.
+echo "[DEBUG] ===== POST-SESSION CLEANUP ====="
 if [ -f "$USER_POST_LOGOUT_SCRIPT_FILE" ] ; then
-    echo "Regolith is launching user post-logout file $USER_POST_LOGOUT_SCRIPT_FILE"
+    echo "[DEBUG] Regolith is launching user post-logout file $USER_POST_LOGOUT_SCRIPT_FILE"
 	timeout --verbose 5 bash "$USER_POST_LOGOUT_SCRIPT_FILE"
+    echo "[DEBUG] Post-logout script completed"
+else
+    echo "[DEBUG] No post-logout script found at: ${USER_POST_LOGOUT_SCRIPT_FILE:-unset}"
 fi
+
+echo "[DEBUG] ===== REGOLITH WAYLAND SESSION END ====="
